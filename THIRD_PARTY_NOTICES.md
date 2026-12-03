@@ -9,6 +9,7 @@
 | shiboken2 | 5.15.2.1 | LGPLv3 | PySide2 绑定层 |
 | jeepney | 0.8+ | MIT | 会话 D-Bus 客户端（MPRIS / 通知） |
 | Python | 3.8 | PSF License | 运行时 |
+| RunCat Neo | 提交 bfcd001 | Apache-2.0 | 宠物奔跑猫的 5 帧素材（`assets/cat/`） |
 
 ## LGPL 合规说明
 
@@ -21,6 +22,10 @@
 
 - 三形态几何常量（刘海 238×32 / 胶囊 196×32 / 指示条 56×4、inset、圆角与肩线）参考 **BrimDeck**（Apache-2.0，<https://github.com/MoFeng2223/BrimDeck>）的 `CollapsedGeometry`，按其许可证要求在此署名。
 - 五套皮肤的参数与命名参考 **岛仔 Daozai**（MIT，<https://github.com/Renly1994/xiaotang-daozai>），「悬浮云」皮肤原作者为 啵（@hanhb123）。上游 MIT 版权声明为 Copyright (c) 2026 小唐的Token and Daozai contributors。
+- 收起态宠物的 5 张奔跑猫素材取自 **RunCat Neo**（Apache-2.0，<https://github.com/runcat-dev/RunCatNeo>），
+  原文件 `Media.xcassets/Runners/Cat/cat-frame-0..4.png`（56×36），运行时按主题文字色染色后缓存。
+  素材仅移除了原图的 `iCCP` 色彩描述块（该 sRGB 描述符不合规，会让 libpng 每次解码都打印警告），像素内容未作修改。
+  上游 Apache 2.0 要求保留署名，本表与此说明即为署名；完整许可证见 <http://www.apache.org/licenses/LICENSE-2.0>。
 - 图标为本次项目自绘。
 
 ## 打包工具

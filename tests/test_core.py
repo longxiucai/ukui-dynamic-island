@@ -2,6 +2,7 @@
 
     .build-venv/bin/python tests/test_core.py
 """
+import math
 import os
 import sys
 import subprocess
@@ -1064,6 +1065,72 @@ def test_monitor_sources():
     assert sources.read_temperature() is None or sources.read_temperature() > 0
 
 
+def test_pet_fps():
+    """猫速走平方根曲线：空闲慢跑、满载封顶，低负载也要看得出在动。"""
+    assert render.pet_fps(0.0) == render.PET_IDLE_FPS
+    assert render.pet_fps(1.0) == render.PET_MAX_FPS
+    # 平方根：25% 负载已经走到区间中点，而不是线性的一头
+    assert render.pet_fps(0.25) == render.PET_IDLE_FPS + (
+        render.PET_MAX_FPS - render.PET_IDLE_FPS) * 0.5
+    assert render.pet_fps(0.25) > render.pet_fps(0.0) * 2, "低负载必须看得见"
+    assert render.pet_fps(1.0) < 25.0, "满载不能快到糊成片"
+    # 区间外必须夹住
+    assert render.pet_fps(9.0) == render.PET_MAX_FPS
+    assert render.pet_fps(-1.0) == render.PET_IDLE_FPS
+    # 心情：专注放慢并触底，happy 被上限夹住
+    assert render.pet_fps(0.0, "focus") == render.PET_MIN_FPS
+    assert render.pet_fps(1.0, "happy") == render.PET_MAX_FPS
+    assert render.pet_fps(0.5, "focus") < render.pet_fps(0.5, "awake")
+    assert render.pet_fps(None) == render.pet_idle_fps("awake")
+    assert render.pet_idle_fps("focus") == render.PET_MIN_FPS
+    assert render.pet_idle_fps("music") == render.PET_IDLE_FPS * render.PET_MOOD_RATE["music"]
+
+
+def test_pet_load_smoothing():
+    """EMA 只在采样点推进：dt=0 不动，2 秒一步收敛，读数缺失时原样返回。"""
+    assert render.pet_smooth(None, 0.5, 2.0) == 0.5, "首个读数直接采纳"
+    assert render.pet_smooth(0.5, None, 2.0) is None, "监控关闭后不残留读数"
+    assert render.pet_smooth(0.0, 1.0, 0.0) == 0.0, "dt=0 不得推进"
+    assert render.pet_smooth(0.0, 1.0, -5.0) == 0.0, "时钟倒退不得推进"
+    half = render.pet_smooth(0.0, 1.0, render.PET_SMOOTH_TAU)
+    assert abs(half - (1 - 1 / math.e)) < 1e-9, half
+    step = render.pet_smooth(0.0, 1.0, 2.0)
+    assert 0.0 < step < 1.0 and step > 0.2, step
+    # 连续采样必须单调收敛到读数
+    value, history = 0.0, []
+    for _ in range(6):
+        value = render.pet_smooth(value, 1.0, 2.0)
+        history.append(value)
+    assert history == sorted(history), history
+    assert abs(history[-1] - (1 - math.exp(-12.0 / render.PET_SMOOTH_TAU))) < 1e-9
+
+
+def test_pet_sprites_have_no_iccp():
+    """猫素材必须剥掉 iCCP：RunCat 原图的 sRGB 描述符不合规，libpng 每次解码
+    都往 stderr 打一行警告。像素本身不能改动。
+
+    按块解析而不是在整份字节里搜 "iCCP"：压缩后的 IDAT 里可能出现同样的四个字节。
+    """
+    import struct
+
+    def chunk_types(data):
+        assert data[:8] == b"\x89PNG\r\n\x1a\n"
+        types = []
+        offset = 8
+        while offset < len(data):
+            length = struct.unpack(">I", data[offset:offset + 4])[0]
+            types.append(data[offset + 4:offset + 8])
+            offset += 12 + length
+        return types
+
+    root = ROOT / "assets" / "cat"
+    for index in range(render.PET_FRAMES):
+        types = chunk_types((root / f"cat-frame-{index}.png").read_bytes())
+        assert b"iCCP" not in types, (index, types)
+        assert types[0] == b"IHDR" and types[-1] == b"IEND", (index, types)
+        assert b"IDAT" in types, (index, types)
+
+
 def test_trae_and_workbuddy_online():
     import base64
     import json
@@ -1409,6 +1476,9 @@ if __name__ == "__main__":
     test_trae_session()
     test_copilot_device_login()
     test_monitor_sources()
+    test_pet_fps()
+    test_pet_load_smoothing()
+    test_pet_sprites_have_no_iccp()
     test_autostart_entry_is_cwd_independent()
     test_autostart_ensure_repairs_dead_entries_only()
     print("OK: themes, geometry, config, motion, sources, weather, music, "

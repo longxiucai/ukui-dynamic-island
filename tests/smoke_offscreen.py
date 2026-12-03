@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import time
+import builtins
 from datetime import datetime
 from pathlib import Path
 
@@ -1034,7 +1035,9 @@ def check_notice_pet_clip() -> None:
 
     def spy(painter, x, cy, size, *args, **kwargs):
         clip = painter.clipBoundingRect()
-        seen.append((x, size, clip.left(), clip.right()))
+        # The cat sprite is wider than the slot height it is painted at.
+        seen.append((x, size * render.PET_WIDTH / render.PET_HEIGHT,
+                     clip.left(), clip.right()))
         return original(painter, x, cy, size, *args, **kwargs)
 
     window_module.render.paint_pet = spy
@@ -1045,6 +1048,118 @@ def check_notice_pet_clip() -> None:
     assert seen, "compact notice did not paint the pet"
     for x, size, clip_left, clip_right in seen:
         assert clip_left <= x and clip_right >= x + size, (x, size, clip_right)
+    win.close()
+    win.deleteLater()
+
+
+def check_pet_beat() -> None:
+    """The cat runs at a CPU-driven pace, and only when nothing else does."""
+    win = IslandWindow(dict(config.DEFAULTS), theme.load("classic"))
+    win.set_data({"battery": 0.8, "cpu": 0.0, "memory": 0.3})
+    win.show()
+    win.set_expanded(False, animate=False)
+    win._tick()
+    win._frame.stop()          # pretend the open/close spring has settled
+    win._tick()
+    assert win._pet.isActive(), "collapsed pill must animate the cat"
+    idle_interval = win._pet.interval()
+    assert idle_interval == int(round(1000 / render.pet_fps(0.0))), idle_interval
+    # 满载时心跳必须明显更快，否则猫就不跟 CPU 联动；EMA 需要几次采样才收敛
+    steps = []
+    for _ in range(8):
+        win._pet_load_at = time.monotonic() - 2.0   # 距上次采样 2 秒
+        win.set_data({"battery": 0.8, "cpu": 1.0, "memory": 0.3})
+        win._frame.stop()
+        win._tick()
+        steps.append(win._pet.interval())
+    assert steps == sorted(steps, reverse=True), steps
+    loaded_interval = steps[-1]
+    assert loaded_interval < idle_interval, (idle_interval, loaded_interval)
+    assert idle_interval / loaded_interval > 3, (idle_interval, loaded_interval)
+    # 速度必须被封顶，不能让猫糊成一片
+    assert loaded_interval >= int(round(1000 / render.PET_MAX_FPS)), loaded_interval
+    win._pet_until = time.monotonic() + 5
+    win._frame.stop()
+    win._tick()
+    # happy(1.4x) 会把速度顶到上限，但必须停在封顶值上，不能更快
+    assert win._pet.interval() == int(round(1000 / render.PET_MAX_FPS)), \
+        win._pet.interval()
+    win._pet_until = 0.0
+    win._pet_load_at = time.monotonic() - 2.0
+    win.set_data({"battery": 0.8, "cpu": 0.0, "memory": 0.3})
+    win._frame.stop()
+    win._tick()
+    win.set_expanded(True, animate=False)
+    win._frame.stop()
+    win._tick()
+    assert not win._pet.isActive(), "open panel has no cat to animate"
+    win.set_expanded(False, animate=False)
+    win._frame.stop()
+    win._tick()
+    assert win._pet.isActive()
+    win._beat.start()
+    win._tick()
+    assert not win._pet.isActive(), "a faster heartbeat already covers the cat"
+    win._beat.stop()
+    win.cfg["show_pet"] = False
+    win._tick()
+    assert not win._pet.isActive(), "the switch must stop the cat timer"
+    win.close()
+    win.deleteLater()
+
+
+def check_pet_cpu_when_monitoring_off() -> None:
+    """关掉资源监控后猫按心情定速，并且绝不偷偷读 /proc/stat。"""
+    win = IslandWindow(dict(config.DEFAULTS), theme.load("classic"))
+    win._pet_load_at = time.monotonic() - 2.0
+    win.set_data({"battery": 0.8, "cpu": 0.5, "memory": 0.3})
+    assert win._pet_fps() == render.pet_fps(0.5), "监控开启时跟随 CPU"
+    win.set_data({"battery": 0.8, "cpu": None, "memory": None})
+    opens = []
+    real_open = builtins.open
+
+    def counting(path, *a, **k):
+        opens.append(str(path))
+        return real_open(path, *a, **k)
+
+    builtins.open = counting
+    try:
+        win._pet_mood = lambda: "music"
+        assert win._pet_fps() == render.pet_idle_fps("music")
+        win._pet_mood = lambda: "focus"
+        assert win._pet_fps() == render.pet_idle_fps("focus")
+        win._pet_phase()
+    finally:
+        builtins.open = real_open
+    assert not [path for path in opens if "proc" in path], opens
+    # 监控重新打开后要能恢复联动
+    win._pet_mood = lambda: "awake"
+    win._pet_load_at = time.monotonic() - 2.0
+    win.set_data({"battery": 0.8, "cpu": 0.8, "memory": 0.3})
+    assert win._pet_load is not None, "读数恢复后重新跟随 CPU"
+    win.close()
+    win.deleteLater()
+
+
+def check_pet_phase_catches_up() -> None:
+    """事件循环被卡住后，猫不能把欠下的时间一次性快进好几圈。"""
+    win = IslandWindow(dict(config.DEFAULTS), theme.load("classic"))
+    win.set_data({"battery": 0.8, "cpu": 1.0, "memory": 0.3})
+    win._pet_load = 1.0
+    win.show()
+    win.set_expanded(False, animate=False)
+    win._frame.stop()
+    win._tick()
+    win._pet_phase()                       # 建立基线
+    baseline = win._pet_frames
+    win._pet_at -= 30.0                    # 假装事件循环卡了 30 秒
+    advanced = win._pet_phase() - baseline
+    assert advanced <= 0.2 * render.PET_MAX_FPS + 0.001, advanced
+    assert advanced < render.PET_FRAMES, "最多欠一整个步态周期"
+    # 反向验证：不夹 dt 时 30 秒会快进 600 帧，证明这条断言抓得住回归
+    win._pet_at -= 30.0
+    unclamped = 30.0 * win._pet_fps()
+    assert win._pet_phase() - baseline < unclamped / 10, unclamped
     win.close()
     win.deleteLater()
 
@@ -2100,6 +2215,9 @@ def main() -> int:
     check_clip_image_capture()
     check_lit_page_priority()
     check_notice_pet_clip()
+    check_pet_beat()
+    check_pet_cpu_when_monitoring_off()
+    check_pet_phase_catches_up()
     check_refresh_feedback()
     check_mail_flag_feedback()
     check_clock_text()

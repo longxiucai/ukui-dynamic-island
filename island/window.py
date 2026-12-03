@@ -14,8 +14,8 @@ from PySide2.QtGui import (QColor, QDrag, QFont, QCursor, QGuiApplication,
                            QPainter, QPainterPath, QPen, QPixmap)
 from PySide2.QtWidgets import QFileDialog, QLineEdit, QWidget
 
-from island import (blur, geometry, lyrics, mail, meeting, render, stock as
-                    stock_module, weather, x11)
+from island import (blur, geometry, lyrics, mail, meeting, render,
+                    stock as stock_module, weather, x11)
 from island.mail_reader import MailReader
 from island.motion import Spring
 from island.music import format_time
@@ -263,6 +263,14 @@ class IslandWindow(QWidget):
         self._page_beat = QTimer(self)
         self._page_beat.setInterval(16)
         self._page_beat.timeout.connect(self._page_advance)
+        # The cat runs on its own heartbeat, retuned from the CPU load. Every
+        # other heartbeat already repaints often enough to animate it for free.
+        self._pet = QTimer(self)
+        self._pet_frames = 0.0
+        self._pet_at = time.monotonic()
+        self._pet_load = None
+        self._pet_load_at = 0.0
+        self._pet.timeout.connect(self.update)
 
         self.setWindowTitle("UKUI 灵动岛")
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool | Qt.WindowStaysOnTopHint
@@ -411,6 +419,7 @@ class IslandWindow(QWidget):
             self._h.snap(self._h.target)
             self._swell.snap(self._swell.target)
             self._frame.stop()
+        self._sync_pet_beat()
         self._sync_geometry()
 
     def _lyric_fading(self):
@@ -493,10 +502,10 @@ class IslandWindow(QWidget):
             return self._notice_parts(scale)
         gap = 6 * scale
         gauge = 19 * scale
-        parts = ([("cpu", gauge, None), ("mem", gauge, None)]
-                 if self.cfg.get("show_monitor", True) else [])
-        if self.cfg.get("show_pet", True):
-            parts.append(("pet", 15 * scale, None))
+        parts = ([("pet", render.PET_WIDTH * scale, None)]
+                 if self.cfg.get("show_pet", True) else [])
+        if self.cfg.get("show_monitor", True):
+            parts += [("cpu", gauge, None), ("mem", gauge, None)]
         if self._activity_visible():
             label = str(self.activity.get("label") or "")
             width = (18 * scale + render.text_width(
@@ -563,7 +572,7 @@ class IslandWindow(QWidget):
 
         if self.cfg.get("show_pet", True) and not (
                 self.music and self.music.get("title")):
-            parts.append(["pet", 15 * scale, None])
+            parts.append(["pet", render.PET_WIDTH * scale, None])
         if self.focus["running"]:
             parts.append(["focus", 56 * scale, "focus"])
         if self.music and self.music.get("title"):
@@ -1432,6 +1441,7 @@ class IslandWindow(QWidget):
         if "weather" not in data:
             self.data["weather"] = weather
         self.sample_at = datetime.now()
+        self._note_pet_load()
         self._apply_geometry(animate=True)
         self.update()
 
@@ -1507,6 +1517,7 @@ class IslandWindow(QWidget):
         if (self._notice is not None
                 and time.monotonic() >= self._notice_until):
             self._show_next_notice(force=True)
+        self._sync_pet_beat()
         self.update()
 
     def _inside(self) -> bool:
@@ -1600,6 +1611,7 @@ class IslandWindow(QWidget):
             self._sync_geometry()
         self._sync_overlays()
         QTimer.singleShot(80, self._apply_blur)
+        self._sync_pet_beat()
 
     def toggle(self):
         if not self.expanded:
@@ -2234,8 +2246,8 @@ class IslandWindow(QWidget):
                     "--" if value is None else f"{int(value * 100)}",
                     theme, "accent" if kind == "cpu" else "textPrimary")
             elif kind == "pet":
-                render.paint_pet(p, x, cy, 15 * scale, theme, self._pet_mood(),
-                                 time.monotonic())
+                render.paint_pet(p, x, cy, render.PET_HEIGHT * scale, theme,
+                                 self._pet_mood(), self._pet_phase())
             elif kind == "music":
                 music_text, info = self._compact_music_text()
                 if self.music.get("status") == "Playing":
@@ -2516,6 +2528,62 @@ class IslandWindow(QWidget):
         if time.monotonic() < self._pet_until:
             return "happy"
         return "awake"
+
+    def _sync_pet_beat(self):
+        """Pace the cat with the CPU load, and only when nothing else does.
+
+        The pill is the only place the cat lives, so the beat stops while the
+        panel is open, hidden or already covered by a faster timer. The frame
+        counter itself advances on the wall clock while painting, so a timer
+        that fires late (or another heartbeat) cannot change the cat's speed.
+        """
+        busy = (self._beat.isActive() or self._frame.isActive()
+                or self._page_beat.isActive())
+        wanted = (self.cfg.get("show_pet", True) and not self.expanded
+                  and self.isVisible() and not self._fs_hidden and not busy)
+        if not wanted:
+            self._pet.stop()
+            return
+        fps = self._pet_fps()
+        interval = max(16, int(round(1000 / fps)))
+        if not self._pet.isActive():
+            self._pet_at = time.monotonic()
+        if self._pet.interval() != interval:
+            self._pet.setInterval(interval)
+        self._pet.start()
+
+    def _pet_phase(self):
+        """Accumulated sprite frames, advanced by elapsed time and load.
+
+        dt 要夹住：事件循环被长任务卡住时，Qt 会欠下一大段时间，不夹的话
+        恢复的那一帧会把猫快进好几圈。
+        """
+        now = time.monotonic()
+        self._pet_frames += min(0.2, now - self._pet_at) * self._pet_fps()
+        self._pet_at = now
+        return self._pet_frames
+
+    def _pet_fps(self):
+        """Cat speed: CPU load when monitoring is on, mood when it is off.
+
+        关掉 show_monitor 后 Sampler 不再采样，这里不去偷偷读 /proc/stat，
+        只按心情定速，尊重“关掉资源监控就不再碰资源”的约定。
+        """
+        if self._pet_load is None:
+            return render.pet_idle_fps(self._pet_mood())
+        return render.pet_fps(self._pet_load, self._pet_mood())
+
+    def _note_pet_load(self):
+        """Smooth the CPU reading at sample time, not at paint time.
+
+        Sampler 每 2 秒给一次读数，直接用它会让猫速一跳一跳；EMA 只在采样点
+        推进，绘制时只读结果，重复绘制不会把平滑推过头。
+        """
+        cpu = self.data.get("cpu")
+        now = time.monotonic()
+        dt = now - self._pet_load_at if self._pet_load_at else 0.0
+        self._pet_load_at = now
+        self._pet_load = render.pet_smooth(self._pet_load, cpu, dt)
 
     def _paint_music_page(self, p):
         state = self._music_state()

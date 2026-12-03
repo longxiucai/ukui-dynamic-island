@@ -540,6 +540,9 @@ def _self_test(argv) -> int:
         tick, {"type": "event_msg", "payload": {"type": "agent_message",
                                                 "message": "ok"}}, 1.0)
     assert tick["state"] == "responding" and tick["detail"] == "ok"
+    # 宠物素材必须随包到位：漏打包时 paint_pet 会静默什么都不画
+    assert len(render.cat_frames(theme.load("classic"), 15.0)) == render.PET_FRAMES, \
+        "cat sprite sheet missing from the bundle"
     report = {"version": __version__, "themes": [], "rendered": [],
               "modules": ["mail", "calendar", "quota", "stock", "activity",
                           "meeting", "notify"]}

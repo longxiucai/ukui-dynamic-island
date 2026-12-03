@@ -1,13 +1,57 @@
-"""All painting. Pure: inputs are theme + shape + state, no IO."""
+"""All painting. Inputs are theme + shape + state; the only IO is the cat
+sprite sheet, read once and cached."""
 import math
 
+from island import theme
 from PySide2.QtCore import QPointF, QRectF, Qt
 from PySide2.QtGui import (QColor, QFont, QFontDatabase, QFontMetrics,
-                           QFontMetricsF,
+                           QFontMetricsF, QImage,
                            QLinearGradient, QPainter, QPainterPath, QPen,
-                           QRadialGradient)
+                           QPixmap, QRadialGradient)
 
 FAMILY_CACHE = {}
+
+# The runner sprite sheet is RunCat Neo's five cat frames (Apache-2.0); the
+# source PNGs are 56x36, so the slot is wider than it is tall.
+PET_FRAMES = 5
+PET_HEIGHT = 15.0
+PET_WIDTH = PET_HEIGHT * 56.0 / 36.0
+# RunCat scales speed linearly from 2 to 40 fps, which reads as stuck below
+# 5% CPU and blurs into a streak at 100%. This keeps one gait cycle between
+# 0.23 s and 0.83 s and bends the load axis so light load is already visible.
+PET_IDLE_FPS = 6.0
+PET_MAX_FPS = 22.0
+PET_MIN_FPS = 4.0
+PET_MOOD_RATE = {"awake": 1.0, "music": 1.2, "focus": 0.6, "happy": 1.4}
+# 平滑时间常数：CPU 每 2 秒才采一次，不平滑会让速度一跳一跳。
+PET_SMOOTH_TAU = 5.0
+_CAT_CACHE = {}
+
+
+def pet_fps(cpu, mood: str = "awake") -> float:
+    """Frames per second for the runner, from idle jog to a capped sprint."""
+    if cpu is None:
+        return pet_idle_fps(mood)
+    load = max(0.0, min(1.0, cpu))
+    fps = PET_IDLE_FPS + (PET_MAX_FPS - PET_IDLE_FPS) * math.sqrt(load)
+    return max(PET_MIN_FPS, min(PET_MAX_FPS,
+                                fps * PET_MOOD_RATE.get(mood, 1.0)))
+
+
+def pet_idle_fps(mood: str = "awake") -> float:
+    """资源监控关闭、没有 CPU 读数时的速度：只按心情慢跑。"""
+    return max(PET_MIN_FPS, min(PET_MAX_FPS,
+                                PET_IDLE_FPS * PET_MOOD_RATE.get(mood, 1.0)))
+
+
+def pet_smooth(previous, cpu, dt: float) -> float:
+    """Exponential moving average, so a 2 s sample does not step the speed."""
+    if cpu is None:
+        return None
+    if previous is None:
+        return cpu
+    alpha = 1.0 - math.exp(-max(0.0, dt) / PET_SMOOTH_TAU)
+    return previous + (cpu - previous) * alpha
 
 
 def ui_font(px: float, weight=QFont.Normal) -> QFont:
@@ -529,42 +573,56 @@ def paint_trend(painter: QPainter, rect: QRectF, points, baseline: float,
 
 def paint_pet(painter: QPainter, x: float, cy: float, size: float, theme,
               mood: str = "awake", phase: float = 0.0) -> None:
-    """The island's small companion: one vector face, no image assets."""
-    s = size
-    painter.save()
-    painter.setRenderHint(QPainter.Antialiasing, True)
-    painter.setPen(Qt.NoPen)
-    painter.setBrush(theme.color("textPrimary"))
-    painter.drawEllipse(QPointF(x + s / 2, cy), s * 0.46, s * 0.42)
-    ink = theme.color("surface")
-    painter.setBrush(ink)
-    blink = (phase % 4.6) > 4.4 and mood not in ("music", "focus")
-    for offset in (-0.17, 0.17):
-        if blink:
-            painter.setPen(QPen(ink, max(1.0, s * 0.07)))
-            painter.drawLine(QPointF(x + s * (0.5 + offset) - s * 0.05, cy - s * 0.06),
-                             QPointF(x + s * (0.5 + offset) + s * 0.05, cy - s * 0.06))
-            painter.setPen(Qt.NoPen)
-        else:
-            painter.drawEllipse(QPointF(x + s * (0.5 + offset), cy - s * 0.07),
-                                s * 0.065, s * 0.09)
-    painter.setPen(QPen(ink, max(1.0, s * 0.055), Qt.SolidLine, Qt.RoundCap))
-    if mood == "music":
-        painter.setBrush(ink)
-        painter.drawEllipse(QPointF(x + s * 0.5, cy + s * 0.17), s * 0.09, s * 0.12)
-    elif mood == "focus":
-        painter.drawLine(QPointF(x + s * 0.4, cy + s * 0.17),
-                         QPointF(x + s * 0.6, cy + s * 0.17))
-    elif mood == "happy":
-        path = QPainterPath()
-        path.moveTo(x + s * 0.4, cy + s * 0.13)
-        path.quadTo(x + s * 0.5, cy + s * 0.28, x + s * 0.6, cy + s * 0.13)
-        painter.setBrush(Qt.NoBrush)
-        painter.drawPath(path)
-    else:
-        painter.drawArc(QRectF(x + s * 0.38, cy + s * 0.06, s * 0.24, s * 0.16),
-                        200 * 16, 140 * 16)
-    painter.restore()
+    """The island's runner: five RunCat frames, tinted to the theme ink.
+
+    Frames are decoded and tinted once per (color, height) and cached, so a
+    running cat costs one blit. `size` stays the slot height; the sprite is
+    PET_WIDTH / PET_HEIGHT wider than it is tall. `phase` is the caller's
+    accumulated frame count, so a changing `pet_fps` never rewinds the cat.
+    """
+    frames = cat_frames(theme, size)
+    if not frames:
+        return
+    frame = frames[int(phase) % len(frames)]
+    painter.drawPixmap(int(round(x)), int(round(cy - frame.height() / 2.0)),
+                       frame)
+
+
+def cat_frames(theme, height: float):
+    """Tinted cat pixmaps for one slot height, or () when the assets are gone."""
+    height = max(1, int(round(height)))
+    ink = theme.color("textPrimary")
+    key = (ink.name(), height)
+    frames = _CAT_CACHE.get(key)
+    if frames is None:
+        frames = _load_cat_frames(ink, height)
+        # shortcut: cache is keyed by rounded height, so a continuous scale
+        # slider would grow it; 24 covers every theme x scale we ship.
+        if len(_CAT_CACHE) > 24:
+            _CAT_CACHE.clear()
+        _CAT_CACHE[key] = frames
+    return frames
+
+
+def _load_cat_frames(ink, height: int):
+    source = theme.resource_dir() / "assets" / "cat"
+    frames = []
+    for index in range(PET_FRAMES):
+        image = QImage(str(source / f"cat-frame-{index}.png"))
+        if image.isNull():
+            return ()
+        width = max(1, int(round(height * image.width() / image.height())))
+        image = image.scaled(width, height, Qt.KeepAspectRatio,
+                             Qt.SmoothTransformation)
+        tinted = QImage(image.size(), QImage.Format_ARGB32)
+        tinted.fill(QColor(0, 0, 0, 0))
+        painter = QPainter(tinted)
+        painter.drawImage(tinted.rect(), image, image.rect())
+        painter.setCompositionMode(QPainter.CompositionMode_SourceIn)
+        painter.fillRect(tinted.rect(), ink)
+        painter.end()
+        frames.append(QPixmap.fromImage(tinted))
+    return frames
 
 
 def paint_chevron(painter: QPainter, x: float, cy: float, direction: float,

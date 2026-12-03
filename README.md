@@ -11,6 +11,7 @@
 ### 收起态
 
 - 显示时钟、日期、电量、天气、CPU/内存环、可配置的股票涨跌幅和状态块。股票可以关掉常驻，只保留展开页；没有电池的设备自动隐藏电量。
+- 最左边是一只奔跑的猫，速度跟着 CPU 占用走：空闲慢跑，占用越高跑得越快。不想要可以在设置的外观页关掉。
 - 待办、专注、邮件、饮水提醒会在对应状态出现。
 - 外观可以选刘海、胶囊或指示条，皮肤有经典、奶油、毛玻璃·浅、毛玻璃·深和悬浮云五种，形态和皮肤可以自由组合。
 - 股票涨跌只在交易时段显示：沪深 09:30–15:00、港股 09:30–16:00、美股 09:30–16:00（按美东时间）。周末、休市和节假日（按行情日期判断）自动隐藏，收盘后默认再多留 15 分钟。宽限时长和这个开关在设置的外观页「股票」里，关掉开关就恢复成一直显示。展开的股票页不受影响，休市时标题行会标出「休市，收起态已隐藏」。
@@ -203,6 +204,7 @@ rm -rf ~/.config/ukui-dynamic-island ~/.local/state/ukui-dynamic-island
 - 连续运行 24 小时、内存曲线、代码签名和自动更新。
 - 毛玻璃。取决于窗口管理器是否支持 `_KDE_NET_WM_BLUR_BEHIND_REGION`，不支持时使用静态半透明，没有实时模糊。
 - 谁把岛最小化的没有抓到现行，只验证了被最小化之后能自己回来。
+- 宠物的速度联动只在离屏渲染里量过帧率，真桌面上的观感没有比对过；macOS 上的 RunCat 本体也没有运行过。
 
 ## 开发与测试
 
@@ -232,7 +234,7 @@ QT_QPA_PLATFORM=offscreen /usr/bin/python3 tests/style-theme-matrix.py
 
 ## 参考项目
 
-形态几何、主题参数和交互方式参考了 [BrimDeck](https://github.com/MoFeng2223/BrimDeck)（Apache-2.0）和 [岛仔 Daozai](https://github.com/Renly1994/xiaotang-daozai)（MIT）。详细署名见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+形态几何、主题参数和交互方式参考了 [BrimDeck](https://github.com/MoFeng2223/BrimDeck)（Apache-2.0）和 [岛仔 Daozai](https://github.com/Renly1994/xiaotang-daozai)（MIT）；收起态奔跑猫的素材取自 [RunCat Neo](https://github.com/runcat-dev/RunCatNeo)（Apache-2.0）。详细署名见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ## 许可证
 
