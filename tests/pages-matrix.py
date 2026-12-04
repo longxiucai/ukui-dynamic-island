@@ -2,6 +2,7 @@
 
     QT_QPA_PLATFORM=offscreen .build-venv/bin/python tests/pages-matrix.py
 """
+import math
 import os
 import sys
 import tempfile
@@ -108,13 +109,18 @@ def main():
                       "reset_text": "3 个权益包"}],
          "usage": {"today": 520_000, "sessions": 5},
          "note": "官方积分"}]})
+    minutes = list(range(570, 691)) + list(range(780, 901))
+    points = [[f"{m // 60:02d}{m % 60:02d}",
+               round(3584.58 + math.sin(index / 12.0) * 9.0 - index * 0.01, 2)]
+              for index, m in enumerate(minutes)]
     win.set_stock({"status": "ok", "code": "sh000001", "name": "上证指数",
-                   "price": 3587.83, "prev_close": 3584.58, "change": 3.25,
-                   "change_pct": 0.09, "high": 3596.55, "low": 3560.45,
-                   "at": "16:15",
-                   "points": [["0930", 3596.55], ["1000", 3580.12],
-                              ["1100", 3592.40], ["1330", 3560.45],
-                              ["1430", 3590.20], ["1500", 3587.83]]})
+                   "price": points[-1][1], "prev_close": 3584.58,
+                   "change": round(points[-1][1] - 3584.58, 2),
+                   "change_pct": round(
+                       (points[-1][1] - 3584.58) / 3584.58 * 100, 2),
+                   "high": max(value for _, value in points),
+                   "low": min(value for _, value in points),
+                   "at": "15:00", "points": points})
     win.add_notification({"app": "微信", "summary": "在吗", "body": "",
                           "at": "12:28"})
     win.set_expanded(True, animate=False)

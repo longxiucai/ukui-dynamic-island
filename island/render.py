@@ -514,61 +514,204 @@ def paint_bar(painter: QPainter, rect: QRectF, ratio: float, theme,
     painter.restore()
 
 
+AXIS_H = 11.0
+REST_GAP_MINUTES = 10
+
+
+def _minute_of(label):
+    """`HHMM` -> minutes since midnight, or None when unreadable."""
+    text = str(label or "").strip()
+    if len(text) == 3:
+        text = "0" + text
+    if len(text) != 4 or not text.isdigit():
+        return None
+    hour, minute = int(text[:2]), int(text[2:])
+    return hour * 60 + minute if hour < 24 and minute < 60 else None
+
+
+def _clock(minutes):
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
 def paint_trend(painter: QPainter, rect: QRectF, points, baseline: float,
-                theme, token: str = "accent") -> None:
-    """Intraday line with a soft fill and the previous-close baseline."""
+                theme, token: str = "accent", up_token: str = "danger",
+                down_token: str = "success") -> None:
+    """分时图：昨收之上红、之下绿，昨收线实线画出，横坐标标时间和午休。
+
+    昨收两侧的面积和线都按交点切开，所以跨过 0 线的那一段一半红一半绿。
+    纵轴以昨收为中心对称，0 线正好在中间，涨跌幅度也好看。
+    线按点序号铺开，午休两端直接连上，涨跌是连续的；那 90 分钟被压缩，
+    所以靠整点刻度、午休处的虚线和底部的时刻文字把时间位置说明白。
+    """
     values = []
+    minutes = []
     for point in points or []:
         try:
             values.append(float(point[1]))
+            minutes.append(_minute_of(point[0]))
         except (IndexError, TypeError, ValueError):
             continue
-    if len(values) < 2 or rect.width() <= 2 or rect.height() <= 2:
+    try:
+        base = float(baseline)
+    except (TypeError, ValueError):
+        base = 0.0
+    if len(values) < 2 or rect.width() <= 2 or rect.height() <= AXIS_H + 2:
         return
-    marks = values + ([float(baseline)] if baseline else [])
+    plot = QRectF(rect.left(), rect.top(), rect.width(),
+                  rect.height() - AXIS_H)
+    marks = values + ([base] if base else [])
     low, high = min(marks), max(marks)
     pad = (high - low) * 0.12 or max(abs(high) * 0.001, 0.01)
     low, high = low - pad, high + pad
+    if base:
+        reach = max(high - base, base - low)
+        low, high = base - reach, base + reach
+    last = len(values) - 1
 
-    def point_at(index, value):
-        x = rect.left() + rect.width() * index / (len(values) - 1)
-        y = rect.bottom() - rect.height() * (value - low) / (high - low)
-        return QPointF(x, y)
+    def x_at(index):
+        return plot.left() + plot.width() * index / last
 
-    line = QPainterPath(point_at(0, values[0]))
-    for index, value in enumerate(values[1:], 1):
-        line.lineTo(point_at(index, value))
-    area = QPainterPath(line)
-    area.lineTo(rect.right(), rect.bottom())
-    area.lineTo(rect.left(), rect.bottom())
+    def y_at(value):
+        return plot.bottom() - plot.height() * (value - low) / (high - low)
+
+    base_y = y_at(base) if base else 0.0
+    up = theme.color(up_token) if base else theme.color(token)
+    down = theme.color(down_token) if base else theme.color(token)
+    flat = theme.color("textSecondary")
+
+    def gradient(color):
+        fill = QLinearGradient(0.0, plot.top(), 0.0, plot.bottom())
+        top, bottom = QColor(color), QColor(color)
+        top.setAlphaF(0.24)
+        bottom.setAlphaF(0.02)
+        fill.setColorAt(0.0, top)
+        fill.setColorAt(1.0, bottom)
+        return fill
+
+    curve = QPainterPath(QPointF(x_at(0), y_at(values[0])))
+    for index in range(1, len(values)):
+        curve.lineTo(QPointF(x_at(index), y_at(values[index])))
+    area = QPainterPath(curve)
+    area.lineTo(QPointF(plot.right(), plot.bottom()))
+    area.lineTo(QPointF(plot.left(), plot.bottom()))
     area.closeSubpath()
 
-    color = theme.color(token)
-    fill = QLinearGradient(0.0, rect.top(), 0.0, rect.bottom())
-    top = QColor(color)
-    top.setAlphaF(0.24)
-    bottom = QColor(color)
-    bottom.setAlphaF(0.02)
-    fill.setColorAt(0.0, top)
-    fill.setColorAt(1.0, bottom)
+    def side(value):
+        return 0 if not base else (value > base) - (value < base)
+
+    def color_for(mark):
+        if not base or mark > 0:
+            return up
+        return down if mark < 0 else flat
 
     painter.save()
+    painter.setRenderHint(QPainter.Antialiasing)
     painter.setPen(Qt.NoPen)
-    painter.setBrush(fill)
-    painter.drawPath(area)
-    if baseline:
-        pen = QPen(theme.color("hairline"), 1.0, Qt.DashLine)
-        base_y = rect.bottom() - rect.height() * (baseline - low) / (high - low)
-        painter.setPen(pen)
-        painter.drawLine(QPointF(rect.left(), base_y),
-                         QPointF(rect.right(), base_y))
-    pen = QPen(color, 1.6)
+    if base:
+        bands = ((up, QRectF(plot.left(), plot.top(), plot.width(),
+                             max(0.0, base_y - plot.top()))),
+                 (down, QRectF(plot.left(), base_y, plot.width(),
+                               max(0.0, plot.bottom() - base_y))))
+        for color, box in bands:
+            painter.save()
+            clip = QPainterPath()
+            clip.addRect(box)
+            painter.setClipPath(clip)
+            painter.setBrush(gradient(color))
+            painter.drawPath(area)
+            painter.restore()
+    else:
+        painter.setBrush(gradient(up))
+        painter.drawPath(area)
+
+    _paint_trend_axis(painter, rect, plot, minutes, x_at, theme)
+    if base:
+        painter.setPen(QPen(flat, 1.0))
+        painter.drawLine(QPointF(plot.left(), base_y),
+                         QPointF(plot.right(), base_y))
+
+    sides = [side(value) for value in values]
+    pen = QPen(up, 1.6)
     pen.setCapStyle(Qt.RoundCap)
-    pen.setJoinStyle(Qt.RoundJoin)
-    painter.setPen(pen)
-    painter.setBrush(Qt.NoBrush)
-    painter.drawPath(line)
+    for index in range(last):
+        first, second = sides[index], sides[index + 1]
+        if first == 0:
+            first = second
+        start = QPointF(x_at(index), y_at(values[index]))
+        end = QPointF(x_at(index + 1), y_at(values[index + 1]))
+        pieces = [(first, start, end)]
+        if first * second < 0:
+            share = (base - values[index]) / (values[index + 1] - values[index])
+            cross = QPointF(start.x() + (end.x() - start.x()) * share, base_y)
+            pieces = [(first, start, cross), (second, cross, end)]
+        for mark, begin, finish in pieces:
+            pen.setColor(color_for(mark))
+            painter.setPen(pen)
+            painter.drawLine(begin, finish)
+
     painter.restore()
+
+
+def _paint_trend_axis(painter, rect: QRectF, plot: QRectF, minutes, x_at,
+                      theme) -> None:
+    """底部的时间刻度：整点/半点竖线、午休虚线和首尾、整点、午休的时刻文字。"""
+    known = [(index, minute) for index, minute in enumerate(minutes)
+             if minute is not None]
+    if len(known) < 2:
+        return
+    first_x, last_x = x_at(known[0][0]), x_at(known[-1][0])
+    rest_x = 0.0
+    widest = REST_GAP_MINUTES
+    for (index, minute), (nxt, later) in zip(known, known[1:]):
+        if later - minute > widest and nxt - index <= 2:
+            widest, rest_x = later - minute, (x_at(index) + x_at(nxt)) / 2.0
+
+    ticks = []
+    for index, minute in known:
+        if minute % 30:
+            continue
+        x = x_at(index)
+        if x <= first_x + 1 or x >= last_x - 1:
+            continue
+        if rest_x and abs(x - rest_x) < 26.0:
+            continue
+        if ticks and x - ticks[-1][0] < 20.0:
+            continue
+        ticks.append((x, minute))
+    pen = QPen(theme.color("hairline"), 1.0)
+    painter.setPen(pen)
+    for x, _ in ticks:
+        painter.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()))
+    if rest_x:
+        # 午休两端是连着的，虚线只说明这段时间被压缩、对应哪一刻
+        painter.setPen(QPen(theme.color("textTertiary"), 1.0, Qt.DashLine))
+        painter.drawLine(QPointF(rest_x, plot.top()),
+                         QPointF(rest_x, plot.bottom()))
+
+    labels = [(first_x, _clock(known[0][1]), Qt.AlignLeft),
+              (last_x, _clock(known[-1][1]), Qt.AlignRight)]
+    for x, minute in ticks:
+        if minute % 60 == 0:
+            labels.append((x, _clock(minute), Qt.AlignHCenter))
+    if rest_x:
+        labels.append((rest_x, "午休", Qt.AlignHCenter))
+    labels.sort(key=lambda item: item[0])
+    top = rect.bottom() - AXIS_H + 1.0
+    box_h = AXIS_H - 1.0
+    kept_right = None
+    for x, text, align in labels:
+        half = text_width(text, 7.5) / 2.0 + 3.0
+        if align == Qt.AlignLeft:
+            left = plot.left()
+        elif align == Qt.AlignRight:
+            left = plot.right() - 2.0 * half
+        else:
+            left = x - half
+        if kept_right is not None and left < kept_right:
+            continue
+        paint_text(painter, QRectF(left, top, 2.0 * half, box_h), text, theme,
+                   7.5, align=align | Qt.AlignVCenter, token="textTertiary")
+        kept_right = left + 2.0 * half
 
 
 def paint_pet(painter: QPainter, x: float, cy: float, size: float, theme,

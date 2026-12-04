@@ -18,7 +18,7 @@ os.environ["UKUI_ISLAND_CONFIG_DIR"] = tmp + "/config"
 os.environ["UKUI_ISLAND_STATE_DIR"] = tmp + "/state"
 
 from PySide2.QtCore import (QBuffer, QEvent, QIODevice, QMimeData, QObject,
-                            QPoint, QPointF, QRect, QSize, QUrl, Qt,
+                            QPoint, QPointF, QRect, QRectF, QSize, QUrl, Qt,
                             Signal)  # noqa: E402
 from PySide2.QtGui import (QDragEnterEvent, QDropEvent, QImage,
                            QGuiApplication, QMouseEvent, QPainter,
@@ -574,6 +574,103 @@ def _painted_text(win):
     return seen
 
 
+
+
+def check_stock_trend_chart() -> None:
+    """分时图：昨收线要看得清，0 线上方红、下方绿，横坐标标出时间和午休。"""
+    from PySide2.QtGui import QColor
+    from island import render
+
+    t = theme.load("classic")
+    base = 100.0
+    minutes = list(range(570, 691)) + list(range(780, 901))
+    points = [[f"{m // 60:02d}{m % 60:02d}",
+               base + (m % 40) * 0.4 - 8.0] for m in minutes]
+    width, height = 260, 60
+    image = QImage(width, height, QImage.Format_ARGB32)
+    image.fill(t.color("surface"))
+
+    painted = []
+    original = render.paint_text
+
+    def spy(painter, rect, text, *args, **kwargs):
+        painted.append((QRectF(rect), str(text)))
+        return original(painter, rect, text, *args, **kwargs)
+
+    render.paint_text = spy
+    try:
+        painter = QPainter(image)
+        render.paint_trend(painter, QRectF(0, 0, width, height), points,
+                           base, t, "danger")
+        painter.end()
+    finally:
+        render.paint_text = original
+
+    def rows(token):
+        want = QColor(t.color(token))
+        return {y: sum(1 for x in range(width)
+                       if abs(image.pixelColor(x, y).red() - want.red()) < 24
+                       and abs(image.pixelColor(x, y).green() - want.green()) < 24
+                       and abs(image.pixelColor(x, y).blue() - want.blue()) < 24)
+                for y in range(height)}
+
+    def band(counts, top, bottom):
+        return sum(count for y, count in counts.items()
+                   if top <= y < bottom and count)
+
+    base_rows = rows("textSecondary")
+    base_row, longest = max(base_rows.items(), key=lambda item: item[1])
+    assert longest > width * 0.7, f"昨收线不连续：{longest}px"
+    assert 8 < base_row < height - 14, f"昨收线应在图中间：{base_row}"
+
+    red, green = rows("danger"), rows("success")
+    assert band(red, 0, base_row) > 20, "昨收上方要有红线"
+    assert band(green, base_row + 1, height) > 20, "昨收下方要有绿线"
+    assert band(green, 0, base_row - 2) == 0, "昨收上方不该有绿线"
+    assert band(red, base_row + 3, height - 12) == 0, "昨收下方不该有红线"
+
+    assert not [text for _, text in painted if text.startswith("昨收")], \
+        "昨收数值应在页面左栏，不压在图上"
+    axis = sorted(((rect, text) for rect, text in painted
+                   if not text.startswith("昨收")),
+                  key=lambda item: item[0].left())
+    assert [text for _, text in axis] == ["09:30", "11:00", "午休", "14:00",
+                                          "15:00"], [text for _, text in axis]
+    right = None
+    for rect, text in axis:
+        assert rect.width() > 0 and rect.right() <= width + 1, (text, rect)
+        assert rect.top() > base_row, f"{text} 压住了走势区"
+        if right is not None:
+            assert rect.left() >= right, f"{text} 和上一个刻度重叠"
+        right = rect.right()
+    assert axis[0][0].left() <= 1 and axis[-1][0].right() >= width - 1
+
+    def gray(x, y):
+        r, g, b = image.pixelColor(x, y).getRgb()[:3]
+        return max(r, g, b) - min(r, g, b) < 24 and 12 < max(r, g, b) < 160
+
+    def runs(x):
+        col = [gray(x, y) for y in range(2, height - 12)]
+        return sum(1 for i in range(1, len(col)) if col[i] and not col[i - 1])
+
+    rest_x = axis[[text for _, text in axis].index("午休")][0].center().x()
+    assert any(abs(x - rest_x) <= 2 and runs(x) >= 4 for x in range(width)), \
+        "午休处应有一条虚线，好知道它对应哪一刻（色带会把段连成一整条）"
+
+    win = IslandWindow(dict(config.DEFAULTS), theme.load("classic"))
+    win.set_data({"battery": 0.8, "cpu": 0.2, "memory": 0.3})
+    win.set_stock({"status": "ok", "code": "sh000001", "name": "上证指数",
+                   "price": points[-1][1], "prev_close": base,
+                   "change": points[-1][1] - base,
+                   "change_pct": (points[-1][1] - base) / base * 100.0,
+                   "high": max(v for _, v in points),
+                   "low": min(v for _, v in points),
+                   "date": "20261204", "at": "15:00", "points": points})
+    win.set_page("stock")
+    win.set_expanded(True, animate=False)
+    texts = _painted_text(win)
+    assert "昨收 100.00" in texts, texts
+    win.close()
 
 
 def check_todo_dot_needs_confirm() -> None:
@@ -2207,6 +2304,7 @@ def main() -> int:
     check_reminders()
     check_meeting_offer()
     check_stock_session_chip()
+    check_stock_trend_chart()
     check_todo_meeting_detail()
     check_todo_dot_needs_confirm()
     check_tools_default_subpage()

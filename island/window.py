@@ -3545,33 +3545,28 @@ class IslandWindow(QWidget):
             f"{change:+.2f}  {pct:+.2f}%", theme, 9.5, QFont.DemiBold,
             token=token)
 
+        if prev_close:
+            render.paint_text(
+                p, QRectF(area.left(), body + 40, 104, 11),
+                f"昨收 {prev_close:.2f}", theme, 8.5, token="textTertiary")
         high, low = result.get("high"), result.get("low")
         if high is not None:
             render.paint_text(
-                p, QRectF(area.left(), body + 42, 104, 11),
+                p, QRectF(area.left(), body + 50, 104, 11),
                 f"高 {float(high):.2f}", theme, 8.5, token="textTertiary")
         if low is not None:
             render.paint_text(
-                p, QRectF(area.left(), body + 52, 104, 11),
+                p, QRectF(area.left(), body + 60, 104, 11),
                 f"低 {float(low):.2f}", theme, 8.5, token="textTertiary")
 
         chart = QRectF(area.left() + 106, body + 2,
-                       area.width() - 106, 58)
+                       area.width() - 106, area.bottom() - body - 3)
         points = result.get("points") or []
         if len(points) < 2:
             render.paint_text(p, chart, "分时数据暂不可用", theme, 9,
                               token="textTertiary", align=Qt.AlignCenter)
             return
         render.paint_trend(p, chart, points, prev_close, theme, token)
-        start = str(points[0][0])
-        end = str(points[-1][0])
-        render.paint_text(
-            p, QRectF(chart.left(), chart.bottom() + 1, 48, 10),
-            f"{start[:2]}:{start[2:]}", theme, 8, token="textTertiary")
-        render.paint_text(
-            p, QRectF(chart.right() - 48, chart.bottom() + 1, 48, 10),
-            f"{end[:2]}:{end[2:]}", theme, 8,
-            align=Qt.AlignRight | Qt.AlignVCenter, token="textTertiary")
 
     @staticmethod
     def _weather_day_label(index, date):
