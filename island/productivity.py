@@ -21,6 +21,7 @@ WATER_GOAL = 2000
 WATER_STEP = 250
 WEEKDAY_TEXT = "一二三四五六日"
 MEETING_FIELDS = (("code", 32), ("place", 60), ("link", 300))
+DAY_WORDS = (("今天", 0), ("明天", 1))
 
 
 def clean_meeting(value):
@@ -94,6 +95,7 @@ class Productivity:
                         "done_on": str(row.get("done_on") or ""),
                         "remind": str(row.get("remind") or ""),
                         "remind_on": str(row.get("remind_on") or ""),
+                        "reminded": str(row.get("reminded") or ""),
                         "meeting": clean_meeting(row.get("meeting")),
                     })
         water = raw.get("water") or {}
@@ -156,12 +158,13 @@ class Productivity:
                               "repeat": repeat_days(repeat), "done_on": "",
                               "remind": str(remind or ""),
                               "remind_on": str(remind_on or ""),
+                              "reminded": "",
                               "meeting": clean_meeting(meeting)})
         self.todos = self.todos[:MAX_TODOS]
         self._save()
         return True
 
-    def update_todo(self, index, text, repeat=None, remind=""):
+    def update_todo(self, index, text, repeat=None, remind="", remind_on=""):
         text = str(text or "").strip()[:200]
         if not text or not 0 <= index < len(self.todos):
             return False
@@ -170,6 +173,7 @@ class Productivity:
         item["text"] = text
         item["repeat"] = repeat_days(repeat)
         item["remind"] = str(remind or "")
+        item["remind_on"] = str(remind_on or "")
         item["done"] = bool(done and not item["repeat"])
         today = date.today()
         item["done_on"] = (today.isoformat() if done and item["repeat"]
@@ -182,6 +186,11 @@ class Productivity:
         if item.get("repeat"):
             return item.get("done_on") == day.isoformat()
         return bool(item.get("done"))
+
+    def mark_reminded(self, item, stamp):
+        """记下"这一刻已经提醒过"，跟着待办存盘，重启和补发都不重复轰炸。"""
+        item["reminded"] = stamp
+        self._save()
 
     def todo_due(self, item, day=None):
         day = day or date.today()

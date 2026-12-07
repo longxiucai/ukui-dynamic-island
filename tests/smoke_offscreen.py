@@ -765,12 +765,137 @@ def check_todo_meeting_detail() -> None:
     item["remind_on"] = now.date().isoformat()
     win._notice = None
     win._alerts = []
-    win._todo_remind_day = (now - timedelta(days=1)).date().isoformat()
     win._todo_reminder_tick()
     assert win._notice and win._notice["kind"] == "todo"
     win._open_notice()
     assert win._todo_detail == 0, "点横幅要直接看到会议号"
     assert not win._alerts, "横幅不应重复排队"
+
+
+def check_todo_reminder_catchup() -> None:
+    """进程被冻结或关机错过的到点提醒，当天回来要补报，且只报一次。"""
+    from datetime import timedelta
+
+    win = IslandWindow(dict(config.DEFAULTS), theme.load("classic"))
+    now = datetime.now()
+    win.productivity.todos.clear()
+    missed = (now - timedelta(minutes=10)).strftime("%H:%M")
+    win.productivity.add_todo("错过的评审", None, missed, now.date().isoformat())
+    win.productivity.add_todo("后天的评审", None, missed,
+                              (now + timedelta(days=2)).date().isoformat())
+    win.productivity.add_todo("还没到点", None,
+                              (now + timedelta(hours=2)).strftime("%H:%M"),
+                              now.date().isoformat())
+    win.productivity.add_todo("过期的旧待办", None, "00:00",
+                              (now - timedelta(days=1)).date().isoformat())
+    win._notice, win._alerts = None, []
+    win._todo_reminder_tick()
+    kinds = [alert["body"] for alert in ([win._notice] if win._notice else [])
+             + win._alerts]
+    assert kinds == ["错过的评审"], f"只该补报已过点的今天待办，实得 {kinds}"
+
+    win._todo_reminder_tick()
+    assert not win._alerts, "补报过就不该再重复排队"
+    again = IslandWindow(dict(config.DEFAULTS), theme.load("classic"))
+    again._notice, again._alerts = None, []
+    again._todo_reminder_tick()
+    assert not again._alerts, "已提醒状态要落盘，重启不重复"
+
+
+def check_todo_reminder_picker() -> None:
+    """今天/明天/指定日期 三选一 + 月/日/时/分四框：落盘、回显、跨天。"""
+    from datetime import timedelta as td
+
+    win = IslandWindow(dict(config.DEFAULTS), theme.load("classic"))
+    win.productivity.todos.clear()
+    win.set_page("todo")
+    win.set_expanded(True, animate=False)
+    win._do_action("todo_add")
+    win.grab()
+    card = win._todo_card_rect()
+    days = [rect for rect, action, _ in win._hits if action == "todo_day"]
+    customs = [rect for rect, action, _ in win._hits
+               if action == "todo_custom"]
+    quicks = [rect for rect, action, _ in win._hits if action == "todo_quick"]
+    assert (len(days), len(customs), len(quicks)) == (2, 1, 4)
+    boxes = list(win._todo_clock_rects())
+    for rect in days + customs + quicks + boxes:
+        assert card.contains(rect), "块不能跑出卡片"
+    for rect in days + customs + quicks:
+        for box in boxes:
+            assert not rect.intersects(box), "块不能压住输入框"
+    for index, box in enumerate(boxes):
+        for other in boxes[index + 1:]:
+            assert not box.intersects(other), "四框不能互相重叠"
+    assert not customs[0].intersects(days[1]), "第三块不能压住明天块"
+
+    # 三态互斥，始终恰好亮一个
+    assert win._todo_date_value()[1] == "今天"
+    win._do_action("todo_day", "明天")
+    assert win._todo_date_value()[1] == "明天"
+    win._do_action("todo_custom")
+    win.todo_month_input.setText("12")
+    assert win._todo_date_value()[1] == "指定日期"
+    win._do_action("todo_day", "今天")
+    assert win._todo_date_value()[1] == "今天"
+    assert not win.todo_month_input.text(), "点今天要清掉月日框"
+
+    win.todo_input.setText("明天的评审")
+    win.todo_hour_input.setText("9")
+    win.todo_minute_input.setText("5")
+    win._do_action("todo_day", "明天")
+    assert win._todo_day == (datetime.now() + td(days=1)).date().isoformat()
+    win._do_action("todo_save")
+    tomorrow = (datetime.now() + td(days=1)).date().isoformat()
+    item = win.productivity.todos[0]
+    assert item["remind"] == "09:05" and item["remind_on"] == tomorrow, item
+
+    # 分框空着补 00；只填分框不算；编辑回来明天块仍选中
+    win._todo_pick(0)
+    assert win.todo_hour_input.text() == "09" and \
+        win.todo_minute_input.text() == "05"
+    assert win._todo_day == tomorrow
+    win.todo_hour_input.setText("9")
+    win.todo_minute_input.setText("")
+    assert win._todo_time_value() == ("09:00", tomorrow)
+    win.todo_hour_input.setText("")
+    win.todo_minute_input.setText("30")
+    assert win._todo_time_value() == ("", "")
+
+    # 月/日框指定未来具体日期：落盘后编辑回来两框回填、选块都不亮
+    win._do_action("todo_add")
+    win.todo_input.setText("客户回访")
+    win.todo_hour_input.setText("10")
+    win.todo_minute_input.setText("0")
+    win.todo_month_input.setText("12")
+    win.todo_day_input.setText("20")
+    concrete, chosen = win._todo_date_value()
+    assert chosen == "指定日期"
+    win._do_action("todo_save")
+    item = win.productivity.todos[0]
+    assert item["remind"] == "10:00" and item["remind_on"] == concrete, item
+    win._todo_pick(0)
+    assert win.todo_month_input.text() == "12" and \
+        win.todo_day_input.text() == "20"
+    assert win._todo_date_value()[1] == "指定日期"
+    win.todo_month_input.setText("2")
+    win.todo_day_input.setText("30")
+    assert win._todo_date_value() == ("", "指定日期"), \
+        "非法日期不该硬造出一天，但仍选中指定日期块"
+
+    # 整点块算绝对时刻填进时/分框，跨过今晚要顺带选上明天块
+    win.todo_hour_input.setText("")
+    win.todo_minute_input.setText("")
+    win._do_action("todo_quick", 15)
+    clock, day = win._todo_time_value()
+    want = datetime.now() + td(minutes=15)
+    assert clock == want.strftime("%H:%M"), (clock, want)
+    # 没跨天：日期块不选，remind_on 空（按今天）；跨天才写明天
+    crossed = want.date() > datetime.now().date()
+    expected = (want.date().isoformat() if crossed else "")
+    assert day == expected, (day, expected)
+    assert win.todo_hour_input.text() == want.strftime("%H")
+    win.grab()
 
 
 def check_tools_default_subpage() -> None:
@@ -2307,6 +2432,8 @@ def main() -> int:
     check_stock_trend_chart()
     check_todo_meeting_detail()
     check_todo_dot_needs_confirm()
+    check_todo_reminder_catchup()
+    check_todo_reminder_picker()
     check_tools_default_subpage()
     check_tools_notify_dot()
     check_clipboard_image()

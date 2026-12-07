@@ -11,7 +11,7 @@ from PySide2.QtCore import (QBuffer, QEvent, QIODevice, QMimeData, QPoint,
 from PySide2.QtCore import Signal
 from PySide2.QtGui import (QColor, QDrag, QFont, QCursor, QGuiApplication,
                            QFontMetricsF, QImageReader, QLinearGradient,
-                           QPainter, QPainterPath, QPen, QPixmap)
+                           QIntValidator, QPainter, QPainterPath, QPen, QPixmap)
 from PySide2.QtWidgets import QFileDialog, QLineEdit, QWidget
 
 from island import (blur, geometry, lyrics, mail, meeting, render,
@@ -19,7 +19,8 @@ from island import (blur, geometry, lyrics, mail, meeting, render,
 from island.mail_reader import MailReader
 from island.motion import Spring
 from island.music import format_time
-from island.productivity import WATER_GOAL, Productivity, repeat_tag
+from island.productivity import (DAY_WORDS, WATER_GOAL, Productivity,
+                                 repeat_tag)
 from island.sources import format_rate, set_muted, set_volume
 
 
@@ -43,6 +44,8 @@ NOTICE_SECONDS = 8.0
 MEETING_OFFER_SECONDS = 60.0
 WATER_HOURS = (9, 22)
 MAIL_NEW_SECONDS = 600.0
+TODO_QUICK_MINUTES = (15, 30, 60, 120)
+TODO_CATCHUP_SECONDS = 4 * 3600
 WEEKDAYS_ZH = "一二三四五六日"
 WEEKDAYS_EN = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 MONTHS_EN = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
@@ -180,8 +183,7 @@ class IslandWindow(QWidget):
         self._todo_editing = None
         self._todo_choosing = False
         self._todo_repeat = []
-        self._todo_remind_day = datetime.now().date().isoformat()
-        self._todo_reminded = {}
+        self._todo_day = None
         self._cover_path = ""
         self._cover = None
         self._clip_pixmaps = {}
@@ -285,12 +287,27 @@ class IslandWindow(QWidget):
         self.todo_input.setPlaceholderText("新的待办，回车添加")
         self.todo_input.returnPressed.connect(self._todo_submit)
         self.todo_input.hide()
-        self.todo_time_input = QLineEdit(self)
-        self.todo_time_input.setPlaceholderText("09:00（可空）")
-        self.todo_time_input.returnPressed.connect(self._todo_submit)
         self.todo_input.installEventFilter(self)
-        self.todo_time_input.installEventFilter(self)
-        self.todo_time_input.hide()
+        # 日期靠今天/明天块或月/日框，时刻拆时/分框，全部数字校验敲不进非法字符
+        self.todo_month_input = QLineEdit(self)
+        self.todo_month_input.setValidator(QIntValidator(1, 12, self))
+        self.todo_month_input.setMaxLength(2)
+        self.todo_day_input = QLineEdit(self)
+        self.todo_day_input.setValidator(QIntValidator(1, 31, self))
+        self.todo_day_input.setMaxLength(2)
+        self.todo_hour_input = QLineEdit(self)
+        self.todo_hour_input.setValidator(QIntValidator(0, 23, self))
+        self.todo_hour_input.setMaxLength(2)
+        self.todo_minute_input = QLineEdit(self)
+        self.todo_minute_input.setValidator(QIntValidator(0, 59, self))
+        self.todo_minute_input.setMaxLength(2)
+        for box in (self.todo_month_input, self.todo_day_input,
+                    self.todo_hour_input, self.todo_minute_input):
+            box.returnPressed.connect(self._todo_submit)
+            box.installEventFilter(self)
+            box.hide()
+        for box in (self.todo_month_input, self.todo_day_input):
+            box.textChanged.connect(lambda: self.update())
         self.clock = QTimer(self)
         self.clock.timeout.connect(self._tick)
         self.clock.start(1000)
@@ -362,7 +379,10 @@ class IslandWindow(QWidget):
                 and self.progress > 0.9)
         if not show:
             self.todo_input.hide()
-            self.todo_time_input.hide()
+            self.todo_month_input.hide()
+            self.todo_day_input.hide()
+            self.todo_hour_input.hide()
+            self.todo_minute_input.hide()
             return
         self.todo_input.setPlaceholderText(
             "新的待办，回车添加" if self._todo_editing is None
@@ -372,12 +392,16 @@ class IslandWindow(QWidget):
         style = (
             "QLineEdit{background:%s;color:%s;"
             "border:1px solid rgba(%d,%d,%d,0.55);"
-            "border-radius:6px;padding:1px 5px;font-size:11px;}"
+            "border-radius:6px;padding:1px 1px;font-size:11px;}"
             % (palette.color("surface").name(),
                palette.color("textPrimary").name(),
                accent.red(), accent.green(), accent.blue()))
-        for widget, rect in ((self.todo_input, self._todo_input_rect()),
-                             (self.todo_time_input, self._todo_time_rect())):
+        widgets = ((self.todo_input, self._todo_input_rect()),
+                   (self.todo_month_input, self._todo_date_rects()[0]),
+                   (self.todo_day_input, self._todo_date_rects()[1]),
+                   (self.todo_hour_input, self._todo_hour_rect()),
+                   (self.todo_minute_input, self._todo_minute_rect()))
+        for widget, rect in widgets:
             ox, oy = self._window_origin()
             widget.setGeometry(
                 int(rect.left()) - ox,
@@ -386,6 +410,17 @@ class IslandWindow(QWidget):
             widget.setStyleSheet(style)
             widget.show()
             widget.raise_()
+
+    def _todo_clear_edit(self):
+        self._todo_adding = False
+        self._todo_editing = None
+        self._todo_repeat = []
+        self._todo_day = None
+        self.todo_input.clear()
+        self.todo_month_input.clear()
+        self.todo_day_input.clear()
+        self.todo_hour_input.clear()
+        self.todo_minute_input.clear()
 
     def _retarget(self):
         if self.expanded:
@@ -869,20 +904,27 @@ class IslandWindow(QWidget):
     def _todo_reminder_tick(self):
         now = datetime.now()
         today = now.date()
-        if self._todo_remind_day != today.isoformat():
-            self._todo_remind_day = today.isoformat()
-            self._todo_reminded = {}
-        minute = now.strftime("%H:%M")
         for item in self.productivity.todos:
             remind = item.get("remind")
-            if (not remind or remind != minute
-                    or not self.productivity.todo_due(item, today)
+            if (not remind or not self.productivity.todo_due(item, today)
                     or self.productivity.todo_done(item, today)):
                 continue
-            key = (item.get("text", ""), remind)
-            if key in self._todo_reminded:
+            # 重复待办按今天算，一次性待办只认它自己那天（明天的不到日子不报）
+            day = (today.isoformat() if item.get("repeat")
+                   else item.get("remind_on") or today.isoformat())
+            stamp = f"{day}|{remind}"
+            if item.get("reminded") == stamp:
                 continue
-            self._todo_reminded[key] = True
+            try:
+                due = datetime.strptime(stamp, "%Y-%m-%d|%H:%M")
+            except ValueError:
+                continue
+            # 到点报一次；进程被冻结/睡眠/关机错过的，当天晚点回来补报，
+            # 但隔了大半天的过期提醒就别再弹了。reminded 落盘，重启不重复。
+            late = (now - due).total_seconds()
+            if not 0 <= late <= TODO_CATCHUP_SECONDS:
+                continue
+            self.productivity.mark_reminded(item, stamp)
             self._enqueue_alert("todo", "待办到时间了", item["text"], "todo",
                                 key=item)
 
@@ -948,35 +990,141 @@ class IslandWindow(QWidget):
         return QRectF(area.left() + 84, area.top(), area.width() - 84,
                       area.height())
 
-    def _todo_time_rect(self):
+    def _todo_clock_rects(self):
+        """四个框都只容 2 位数字（24px），月/日 在提醒行，时/分 在下一行。"""
         card = self._todo_card_rect()
-        return QRectF(card.left() + 32, card.top() + 41,
-                      card.width() - 40, 17)
+        row1 = card.top() + 41
+        row2 = card.top() + 61
+        return (QRectF(card.left() + 156, row1, 24, 17),
+                QRectF(card.left() + 194, row1, 24, 17),
+                QRectF(card.left() + 32, row2, 24, 17),
+                QRectF(card.left() + 70, row2, 24, 17))
+
+    def _todo_date_rects(self):
+        return self._todo_clock_rects()[:2]
+
+    def _todo_hour_rect(self):
+        return self._todo_clock_rects()[2]
+
+    def _todo_minute_rect(self):
+        return self._todo_clock_rects()[3]
+
+    def _todo_unit_rects(self):
+        """四框右侧空 2px 再写 月/日/时/分 单位字。"""
+        return tuple(QRectF(rect.right() + 2, rect.top(), 10, rect.height())
+                     for rect in self._todo_clock_rects())
+
+    def _todo_day_rects(self):
+        """今天/明天/指定日期 三块互斥，始终恰好亮一个。"""
+        card = self._todo_card_rect()
+        top = card.top() + 41
+        return [QRectF(card.left() + 32, top, 35, 17),
+                QRectF(card.left() + 69, top, 35, 17),
+                QRectF(card.left() + 106, top, 48, 17)]
+
+    def _todo_quick_rects(self):
+        """整点块排在时/分框右边，一行塞得下就用短标签。"""
+        card = self._todo_card_rect()
+        return [QRectF(card.left() + 108 + index * 32, card.top() + 61,
+                       30, 17)
+                for index in range(len(TODO_QUICK_MINUTES))]
+
+    def _todo_day_word(self, day):
+        """把提醒日显示成词：今天/明天，未来用 MM/DD，过去带年份。"""
+        if not day:
+            return ""
+        try:
+            date_value = datetime.strptime(str(day), "%Y-%m-%d").date()
+        except ValueError:
+            return ""
+        delta = (date_value - datetime.now().date()).days
+        if 0 <= delta < len(DAY_WORDS):
+            return DAY_WORDS[delta][0]
+        return date_value.strftime("%m/%d" if delta > 0 else "%Y/%m/%d")
+
+    def _todo_date_value(self):
+        """返回 (提醒日期 ISO 或空, 选中的日期块词)。三块互斥，始终亮一个。"""
+        month = self.todo_month_input.text().strip()
+        day_number = self.todo_day_input.text().strip()
+        if month or day_number:
+            if month and day_number:
+                today = datetime.now().date()
+                try:
+                    candidate = datetime(today.year, int(month),
+                                         int(day_number)).date()
+                    if candidate < today:
+                        candidate = datetime(today.year + 1, int(month),
+                                             int(day_number)).date()
+                    return candidate.isoformat(), "指定日期"
+                except ValueError:
+                    pass
+            return "", "指定日期"
+        if self._todo_day:
+            return self._todo_day, self._todo_day_word(self._todo_day)
+        return "", DAY_WORDS[0][0]
 
     def _todo_time_value(self):
-        text = self.todo_time_input.text().strip().replace("：", ":")
-        match = re.match(r"^([01]?\d|2[0-3]):([0-5]\d)$", text)
-        return f"{int(match.group(1)):02d}:{match.group(2)}" if match else ""
+        """读时/分框拼成时刻；分框空着补 00，只有一个框有值不算。"""
+        hour = self.todo_hour_input.text().strip()
+        minute = self.todo_minute_input.text().strip()
+        if not hour and not minute:
+            remind = ""
+        elif hour:
+            remind = f"{int(hour):02d}:{int(minute or 0):02d}"
+        else:
+            remind = ""
+        day, _chosen = self._todo_date_value()
+        remind_on = ""
+        if remind and day:
+            remind_on = day
+        return remind, remind_on
+
+    def _todo_set_day(self, word):
+        """点今天/明天：清掉月日框，只留这一个块亮。"""
+        delta = next(offset for name, offset in DAY_WORDS if name == word)
+        self._todo_day = (datetime.now().date() +
+                          timedelta(days=delta)).isoformat() if delta else None
+        self.todo_month_input.clear()
+        self.todo_day_input.clear()
+        self.update()
+
+    def _todo_set_custom(self):
+        """点指定日期块：切到自定义态并聚焦月框，用户一输就亮。"""
+        self._todo_day = None
+        self.todo_month_input.setFocus(Qt.OtherFocusReason)
+        self.update()
+
+    def _todo_set_quick(self, minutes):
+        """点「15 分后」这类块：算成绝对时刻填时/分框，跨天选上明天块。"""
+        when = datetime.now() + timedelta(minutes=int(minutes))
+        self.todo_hour_input.setText(f"{when:%H}")
+        self.todo_minute_input.setText(f"{when:%M}")
+        self.todo_month_input.clear()
+        self.todo_day_input.clear()
+        delta = (when.date() - datetime.now().date()).days
+        self._todo_day = (when.date().isoformat()
+                          if 0 < delta < len(DAY_WORDS) else None)
+        self.update()
 
     def _todo_submit(self):
         text = self.todo_input.text()
-        remind = self._todo_time_value()
+        remind, remind_on = self._todo_time_value()
         if self._todo_editing is None:
-            ok = self.productivity.add_todo(text, self._todo_repeat, remind)
+            ok = self.productivity.add_todo(text, self._todo_repeat, remind,
+                                            remind_on)
         else:
             ok = self.productivity.update_todo(
-                self._todo_editing, text, self._todo_repeat, remind)
+                self._todo_editing, text, self._todo_repeat, remind, remind_on)
         if ok:
             self._scroll["todo"] = 0
-            self.todo_input.clear()
-            self.todo_time_input.clear()
             self._pet_until = time.monotonic() + 2.0
             self._apply_geometry(animate=True)
-        self._todo_adding = False
-        self._todo_editing = None
-        self._todo_repeat = []
+        self._todo_clear_edit()
         self.todo_input.hide()
-        self.todo_time_input.hide()
+        self.todo_month_input.hide()
+        self.todo_day_input.hide()
+        self.todo_hour_input.hide()
+        self.todo_minute_input.hide()
         self._sync_overlays()
         self.update()
 
@@ -989,18 +1137,39 @@ class IslandWindow(QWidget):
         self._todo_editing = index
         self._todo_repeat = list(item.get("repeat") or [])
         self.todo_input.setText(item["text"])
-        self.todo_time_input.setText(item.get("remind") or "")
+        remind = item.get("remind") or ""
+        if ":" in remind:
+            hour, minute = remind.split(":", 1)
+            self.todo_hour_input.setText(hour)
+            self.todo_minute_input.setText(minute)
+        else:
+            self.todo_hour_input.clear()
+            self.todo_minute_input.clear()
+        day = item.get("remind_on") or ""
+        self.todo_month_input.clear()
+        self.todo_day_input.clear()
+        self._todo_day = None
+        if day:
+            try:
+                value = datetime.strptime(day, "%Y-%m-%d").date()
+            except ValueError:
+                value = None
+            if value is not None:
+                delta = (value - datetime.now().date()).days
+                if 0 <= delta < len(DAY_WORDS):
+                    self._todo_day = day if delta else None
+                else:
+                    self.todo_month_input.setText(str(value.month))
+                    self.todo_day_input.setText(str(value.day))
         self.todo_input.setFocus(Qt.OtherFocusReason)
 
     def eventFilter(self, obj, event):
-        if (obj in (self.todo_input, self.todo_time_input)
+        if (obj in (self.todo_input, self.todo_month_input,
+                    self.todo_day_input, self.todo_hour_input,
+                    self.todo_minute_input)
                 and event.type() == QEvent.KeyPress
                 and event.key() == Qt.Key_Escape):
-            self._todo_adding = False
-            self._todo_editing = None
-            self._todo_repeat = []
-            self.todo_input.clear()
-            self.todo_time_input.clear()
+            self._todo_clear_edit()
             self.todo_input.clearFocus()
             self._sync_overlays()
             self.update()
@@ -1022,12 +1191,8 @@ class IslandWindow(QWidget):
             self._lit_seen[page] = True
         self._sync_monitor_sampling()
         if page != "todo":
-            self._todo_adding = False
-            self._todo_editing = None
             self._todo_choosing = False
-            self._todo_repeat = []
-            self.todo_input.clear()
-            self.todo_time_input.clear()
+            self._todo_clear_edit()
         if page != "mail":
             self._mail_detail = None
         if page != "tools":
@@ -1586,12 +1751,8 @@ class IslandWindow(QWidget):
         self.expanded = expanded
         self._sync_monitor_sampling()
         if not expanded:
-            self._todo_adding = False
-            self._todo_editing = None
             self._todo_choosing = False
-            self._todo_repeat = []
-            self.todo_input.clear()
-            self.todo_time_input.clear()
+            self._todo_clear_edit()
             self._volume_open = False
         self._swell.target = 0.0
         if expanded:
@@ -1807,7 +1968,7 @@ class IslandWindow(QWidget):
                 self._scroll_by("mail", step,
                                 len(self.mail.get("items") or []), 3)
             elif self.page == "todo":
-                visible = 1 if (self._todo_adding
+                visible = 0 if (self._todo_adding
                                 or self._todo_editing is not None) else 3
                 self._scroll_by("todo", step,
                                 len(self.productivity.todos), visible)
@@ -1915,27 +2076,21 @@ class IslandWindow(QWidget):
         elif action == "todo_add":
             if self._todo_adding:
                 self._todo_adding = False
-                self.todo_input.clear()
-                self.todo_time_input.clear()
+                self._todo_clear_edit()
             else:
                 self._todo_adding = True
                 self._todo_editing = None
                 self._todo_choosing = False
-                self._todo_repeat = []
                 self._scroll["todo"] = 0
-                self.todo_input.clear()
-                self.todo_time_input.clear()
+                self._todo_clear_edit()
+                self._todo_adding = True
             self._sync_overlays()
             if self._todo_adding:
                 self.todo_input.setFocus(Qt.OtherFocusReason)
         elif action == "todo_edit":
             if self._todo_adding or self._todo_editing is not None:
-                self._todo_adding = False
-                self._todo_editing = None
                 self._todo_choosing = False
-                self._todo_repeat = []
-                self.todo_input.clear()
-                self.todo_time_input.clear()
+                self._todo_clear_edit()
             elif len(self.productivity.todos) == 1:
                 self._todo_pick(self.productivity.display_order()[0])
             else:
@@ -1961,6 +2116,12 @@ class IslandWindow(QWidget):
             else:
                 self._todo_repeat.append(day)
             self.update()
+        elif action == "todo_day":
+            self._todo_set_day(str(arg))
+        elif action == "todo_custom":
+            self._todo_set_custom()
+        elif action == "todo_quick":
+            self._todo_set_quick(arg)
         elif action == "todo_toggle":
             self.productivity.toggle_todo(int(arg))
             self._apply_geometry(animate=True)
@@ -2758,8 +2919,29 @@ class IslandWindow(QWidget):
             render.paint_text(p, QRectF(card.left() + 7, card.top() + 41,
                                         25, 15),
                               "提醒", theme, 9, token="textTertiary")
+            # 今天/明天/指定日期 三选一，始终恰好亮一个
+            _day, chosen = self._todo_date_value()
+            day_rects = self._todo_day_rects()
+            for chip, (word, _delta) in zip(day_rects[:2], DAY_WORDS):
+                render.paint_button(p, chip, word, theme,
+                                    active=chosen == word, px=9)
+                self._hits.append((chip, "todo_day", word))
+            custom = day_rects[2]
+            render.paint_button(p, custom, "指定日期", theme,
+                                active=chosen == "指定日期", px=9)
+            self._hits.append((custom, "todo_custom", None))
+            for unit_rect, unit in zip(self._todo_unit_rects(),
+                                       ("月", "日", "时", "分")):
+                render.paint_text(p, unit_rect, unit, theme, 9,
+                                  token="textSecondary")
+            for chip, minutes in zip(self._todo_quick_rects(),
+                                     TODO_QUICK_MINUTES):
+                label = (f"{minutes}分" if minutes < 60
+                         else f"{minutes // 60}时")
+                render.paint_button(p, chip, label, theme, px=9)
+                self._hits.append((chip, "todo_quick", minutes))
 
-        visible = 1 if editing else 3
+        visible = 0 if editing else 3
         rows_order = [index for index in order if index != self._todo_editing]
         offset = min(self._scroll["todo"],
                      max(0, len(rows_order) - visible))
@@ -2788,9 +2970,10 @@ class IslandWindow(QWidget):
                     p.drawLine(QPointF(box.center().x(), box.bottom() - 2.6),
                                QPointF(box.right() - 2.0, row.top() + 2.8))
                 p.restore()
+            day_word = self._todo_day_word(item.get("remind_on"))
+            clock = f"{day_word} {item.get('remind') or ''}".strip()
             tag = " · ".join(part for part in (
-                repeat_tag(item.get("repeat")), item.get("remind") or "")
-                if part)
+                repeat_tag(item.get("repeat")), clock) if part)
             tag_w = (render.text_width(tag, 9) + 5) if tag else 0.0
             reserve = 32 if self._todo_choosing else 16
             text_w = max(24.0, row.width() - 24 - tag_w - reserve)
